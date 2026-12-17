@@ -246,4 +246,55 @@ final class DeskContactTests: XCTestCase {
         feed(desk, touch, count: 4)
         XCTAssertEqual(tracker.fingers.map(\.count), [0,0])
     }
+
+    func testFailedFitKeepsTheAgreedDeskBriefly() throws {
+        let scene = Scene(angle: 90)
+        let desk = try map(scene)
+        var tracker = DeskTracker()
+        var time = 0.0
+        func feed(_ source: DeskMap?, _ gap: Double, count: Int) {
+            for _ in 0..<count {
+                time += 0.04
+                tracker.process(map: source, readings: [reading(scene, gap: gap), DeskReading()],
+                                gravity: scene.gravity, time: time)
+            }
+        }
+        feed(desk, 14, count: 4)
+        XCTAssertEqual(tracker.fingers[0].state, .hover)
+        // The hand hides too much desk for a fit while the finger taps.
+        feed(nil, 0, count: 3)
+        XCTAssertEqual(tracker.fingers[0].state, .touching)
+        XCTAssertEqual(tracker.fingers[0].count, 1)
+        // Past the expiry the reference is dropped.
+        feed(nil, 0, count: 4)
+        XCTAssertNil(tracker.desk)
+        XCTAssertEqual(tracker.fingers[0].state, .unknown)
+    }
+
+    func testTrackpadPositionFollowsSlidesAndFreezesWhileRising() throws {
+        let scene = Scene(angle: 75)
+        let desk = try map(scene)
+        var tracker = DeskTracker()
+        var sampler = DeskTouchSampler()
+        var time = 0.0
+        func step(_ finger: DeskReading) -> DeskTouch {
+            time += 0.04
+            let readings = [finger, DeskReading()]
+            tracker.process(map: desk, readings: readings, gravity: scene.gravity, time: time)
+            return sampler.touches(fingers: tracker.fingers, readings: readings, desk: tracker.desk,
+                                   projection: projection, time: time)[0]
+        }
+        for _ in 0..<5 { _ = step(reading(scene, gap: 0)) }
+        let resting = try XCTUnwrap(step(reading(scene, gap: 0)).position)
+        // Moving left in the unmirrored image is the user's right.
+        var slid = resting
+        for _ in 0..<6 { slid = try XCTUnwrap(step(reading(scene, gap: 0, x: 0.45)).position) }
+        XCTAssertGreaterThan(slid.x, resting.x + 2)
+        XCTAssertEqual(slid.y, resting.y, accuracy: 1)
+        // Still Touch by hysteresis, but rising: the image point moves and
+        // the trackpad position holds.
+        let rising = step(reading(scene, gap: 5, x: 0.40, y: 0.70))
+        XCTAssertEqual(rising.contact, .touching)
+        XCTAssertEqual(rising.position, slid)
+    }
 }

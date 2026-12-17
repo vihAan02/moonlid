@@ -68,10 +68,13 @@ Tap **Start Camera**. Keep your index or middle finger and a patch of level desk
 | **Depth** | TrueDepth distances from the lens. Amber is near, teal is intermediate, indigo is far and black indicates missing or out-of-range readings. |
 | **Overlay** | The depth colors over the video |
 | **Both** | Video and depth in separate panes |
+| **Pointer** | A local trackpad preview: a virtual screen with a cursor that follows your touches |
 
 **Gap** estimates the distance between the finger pad and the desk. The app uses the depth map, phone tilt and an estimate of fingertip thickness. Vision locates each fingertip. Contact detection needs reliable depth on both the finger and the desk. Finger shape, occlusion and depth noise can affect the result, especially for very low hovers.
 
 To test it, slide your fingers while resting them on the desk, then lift them. Check that touch and hover stay steady. Tap **Clear Hits**, hover for ten seconds and check for accidental hits. Try ten taps per finger and ten simultaneous taps. A hit counts on a confirmed hover-to-touch transition. Brief gaps keep the last status visible. Longer tracking loss shows **Unknown**. Try moving the phone to another angle and repeat.
+
+In **Pointer**, slide one finger to move the cursor and tap to click. Tap twice to double-click, or tap and then hold to drag. Slide two fingers to scroll, or tap both at once to right-click. The preview stays on the iPhone and never moves the Mac pointer.
 
 ## Voice
 

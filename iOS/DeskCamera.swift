@@ -12,6 +12,10 @@ struct DeskFrame: Sendable {
     let desk: DeskMap?
     let verticalFOV: Int
     let fingers: [DeskFinger]
+    /// What the camera trackpad would have done so far. Local only.
+    let pointer: DeskPointerPreview
+    /// Capture time of this frame, in the same base as `pointer.actionTime`.
+    let captureTime: TimeInterval
     let timestamp: TimeInterval
 }
 
@@ -32,6 +36,10 @@ final class DeskCamera: NSObject, AVCaptureDataOutputSynchronizerDelegate, @unch
     private let session = AVCaptureSession()
     private var synchronizer: AVCaptureDataOutputSynchronizer?
     private var tracker = DeskTracker()
+    private var sampler = DeskTouchSampler()
+    private let trackpad = DeskTrackpadRecognizer()
+    private var pointer = DeskPointerPreview()
+    private var handlessFrames = 0
     private var depthPreview: (image: CGImage, time: TimeInterval)?
     private var projection: DeskProjection?
     private var fieldOfView: Double = 0
@@ -69,7 +77,11 @@ final class DeskCamera: NSObject, AVCaptureDataOutputSynchronizerDelegate, @unch
     func perform(_ action: Action) {
         queue.async {
             switch action {
-            case .clearCounts: self.tracker.resetCounts()
+            case .clearCounts:
+                self.tracker.resetCounts()
+                _ = self.trackpad.reset()
+                self.sampler.reset()
+                self.pointer = DeskPointerPreview()
             }
         }
     }
@@ -211,10 +223,18 @@ final class DeskCamera: NSObject, AVCaptureDataOutputSynchronizerDelegate, @unch
                         pad(hand, .middleTip, .middleDIP, .middleMCP, inverted)]
             }
             var pads = (try? detect(inverted: invertedHand)) ?? [Pad(), Pad()]
-            if pads.allSatisfy({ $0.points.isEmpty }),
-               let other = try? detect(inverted: !invertedHand), other.contains(where: { !$0.points.isEmpty }) {
-                invertedHand.toggle()
-                pads = other
+            if pads.allSatisfy({ $0.points.isEmpty }) {
+                // With no hand in view, a second Vision pass every frame
+                // doubles the idle cost. Try the other way up now and then.
+                handlessFrames += 1
+                if handlessFrames % 5 == 1,
+                   let other = try? detect(inverted: !invertedHand), other.contains(where: { !$0.points.isEmpty }) {
+                    invertedHand.toggle()
+                    pads = other
+                    handlessFrames = 0
+                }
+            } else {
+                handlessFrames = 0
             }
             let time = CMTimeGetSeconds(rgb.sampleBuffer.presentationTimeStamp)
             let size = CGSize(width: CVPixelBufferGetWidth(pixels), height: CVPixelBufferGetHeight(pixels))
@@ -233,6 +253,9 @@ final class DeskCamera: NSObject, AVCaptureDataOutputSynchronizerDelegate, @unch
                 depthPreview = nil
             }
             tracker.process(map: desk, readings: readings, gravity: gravity, time: time)
+            let touches = sampler.touches(fingers: tracker.fingers, readings: readings, desk: tracker.desk,
+                                          projection: projection, time: time)
+            pointer.apply(trackpad.update(touches, time: time), time: time)
             // Wide formats may be several megapixels. Keep the full view
             // but avoid rendering more pixels than the preview can show.
             let scale = min(1, 960 / max(size.width, size.height))
@@ -241,6 +264,7 @@ final class DeskCamera: NSObject, AVCaptureDataOutputSynchronizerDelegate, @unch
             stream.continuation.yield(DeskFrame(image: image, depthImage: depthPreview?.image,
                                                tips: tracker.fingers.map(\.point), desk: tracker.desk,
                                                verticalFOV: verticalFOV, fingers: tracker.fingers,
+                                               pointer: pointer, captureTime: time,
                                                timestamp: CACurrentMediaTime()))
         }
     }

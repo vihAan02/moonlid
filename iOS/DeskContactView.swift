@@ -169,7 +169,7 @@ private struct DeskStream: View {
 }
 
 struct DeskLiveView: View {
-    enum Mode { case video, depth, overlay, both }
+    enum Mode { case video, depth, overlay, both, pointer }
     private enum Guide { case desk, hand, depth, tracking }
 
     let frame: DeskFrame
@@ -225,13 +225,16 @@ struct DeskLiveView: View {
             Text("Depth").tag(Mode.depth)
             Text("Overlay").tag(Mode.overlay)
             Text("Both").tag(Mode.both)
+            Text("Pointer").tag(Mode.pointer)
         }
         .pickerStyle(.segmented)
     }
 
     @ViewBuilder
     private func previews(wide: Bool) -> some View {
-        if mode == .both {
+        if mode == .pointer {
+            pointerScreen
+        } else if mode == .both {
             let layout = wide ? AnyLayout(VStackLayout(spacing: 6)) : AnyLayout(HStackLayout(spacing: 6))
             layout {
                 preview(.video)
@@ -288,6 +291,78 @@ struct DeskLiveView: View {
         .accessibilityLabel(kind == .video ? "Camera preview" : kind == .depth ? "Depth map" : "Video with depth overlay")
     }
 
+    // A stand-in for the Mac screen, driven by the same pointer commands
+    // the receiver would send. The grid moves with scrolling.
+    private var pointerScreen: some View {
+        GeometryReader { geo in
+            let screen = DeskPointerPreview.screen
+            let rect = AVMakeRect(aspectRatio: screen, insideRect: CGRect(origin: .zero, size: geo.size))
+            let pointer = frame.pointer
+            Canvas { context, size in
+                let scale = size.width / screen.width
+                let step = 90 * scale
+                var grid = Path()
+                let offset = CGPoint(x: (pointer.scrolled.dx * scale).truncatingRemainder(dividingBy: step),
+                                     y: (pointer.scrolled.dy * scale).truncatingRemainder(dividingBy: step))
+                var x = offset.x < 0 ? offset.x + step : offset.x
+                while x < size.width {
+                    grid.move(to: CGPoint(x: x, y: 0))
+                    grid.addLine(to: CGPoint(x: x, y: size.height))
+                    x += step
+                }
+                var y = offset.y < 0 ? offset.y + step : offset.y
+                while y < size.height {
+                    grid.move(to: CGPoint(x: 0, y: y))
+                    grid.addLine(to: CGPoint(x: size.width, y: y))
+                    y += step
+                }
+                context.stroke(grid, with: .color(.white.opacity(0.12)), lineWidth: 1)
+                let tip = CGPoint(x: pointer.cursor.x * scale, y: pointer.cursor.y * scale)
+                var arrow = Path()
+                arrow.move(to: tip)
+                arrow.addLine(to: CGPoint(x: tip.x, y: tip.y + 18))
+                arrow.addLine(to: CGPoint(x: tip.x + 5, y: tip.y + 14))
+                arrow.addLine(to: CGPoint(x: tip.x + 12, y: tip.y + 13))
+                arrow.closeSubpath()
+                let fill: Color = pointer.pressed == .left ? .green : pointer.pressed == .right ? .orange : .white
+                context.fill(arrow, with: .color(fill))
+                context.stroke(arrow, with: .color(.black.opacity(0.7)), lineWidth: 1)
+            }
+            .frame(width: rect.width, height: rect.height)
+            .overlay(alignment: .topLeading) {
+                if let label = pointerLabel {
+                    Text(label)
+                        .font(.caption.weight(.medium)).foregroundStyle(.white)
+                        .padding(.horizontal, 8).padding(.vertical, 4)
+                        .background(.black.opacity(0.6), in: Capsule())
+                        .padding(7)
+                }
+            }
+            .position(x: rect.midX, y: rect.midY)
+        }
+        .background(Color(white: 0.055))
+        .clipShape(RoundedRectangle(cornerRadius: 14))
+        .accessibilityElement(children: .ignore)
+        .accessibilityLabel("Pointer preview")
+        .accessibilityValue(pointerLabel ?? "")
+    }
+
+    // The most recent gesture, shown for a moment after it happens.
+    private var pointerLabel: String? {
+        let pointer = frame.pointer
+        guard let action = pointer.lastAction,
+              pointer.pressed != nil || frame.captureTime - pointer.actionTime < 1.2 else { return nil }
+        switch action {
+        case .click(let count):
+            return count >= 3 ? String(localized: "Triple-click")
+                : count == 2 ? String(localized: "Double-click") : String(localized: "Click")
+        case .rightClick: return String(localized: "Right-click")
+        case .dragging: return String(localized: "Dragging")
+        case .dropped: return String(localized: "Dropped")
+        case .scrolling: return String(localized: "Scrolling")
+        }
+    }
+
     private var markers: some View {
         Canvas { context, size in
             if showDesk, let desk = frame.desk {
@@ -325,7 +400,10 @@ struct DeskLiveView: View {
         case .desk: "Keep a clear patch of level desk in view while the phone settles."
         case .hand: "Move your hand away from the phone until you see your fingertips."
         case .depth: "Separate your fingers so the camera can read their depth."
-        case .tracking: "Gap estimates distance above the desk. A hit counts when hover changes to touch."
+        case .tracking:
+            mode == .pointer
+                ? "Slide one finger to move, tap to click. Slide two to scroll, or tap both to right-click."
+                : "Gap estimates distance above the desk. A hit counts when hover changes to touch."
         }
     }
 
@@ -337,6 +415,8 @@ struct DeskLiveView: View {
                 Spacer()
                 if mode == .video {
                     Text("≈ \(frame.verticalFOV)° vertical view").monospacedDigit().foregroundStyle(.secondary)
+                } else if mode == .pointer {
+                    Text("Local preview, not sent to the Mac").foregroundStyle(.secondary)
                 } else {
                     depthScale
                 }

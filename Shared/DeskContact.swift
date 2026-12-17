@@ -320,7 +320,10 @@ struct DeskTracker {
                 pending = map
             }
         }
-        let current = map != nil && pending == nil && gravity != nil ? desk : nil
+        // A frame whose own fit failed, usually because the hand covers
+        // most of the desk, keeps the agreed plane until it expires or the
+        // phone moves. Only a competing fit withholds it.
+        let current = pending == nil && gravity != nil ? desk : nil
         for i in fingers.indices {
             let reading = readings.count == 2 ? readings[i] : DeskReading()
             fingers[i].update(reading, desk: current, time: time)
