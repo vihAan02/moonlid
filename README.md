@@ -71,7 +71,13 @@ Tap **Start Camera**. Keep your index or middle finger and a patch of level desk
 
 **Gap** estimates the distance between the finger pad and the desk. The app uses the depth map, phone tilt and an estimate of fingertip thickness. Vision locates each fingertip. Contact detection needs reliable depth on both the finger and the desk. Finger shape, occlusion and depth noise can affect the result, especially for very low hovers.
 
-To test it, slide your fingers while resting them on the desk, then lift them. Check that touch and hover stay steady. Tap **Clear Hits**, hover for ten seconds and check for accidental hits. Try ten taps per finger and ten simultaneous taps. A hit counts on a confirmed hover-to-touch transition. Brief gaps keep the last status visible. Longer tracking loss shows **Unknown**. Try moving the phone to another angle and repeat.
+Once the phone settles, a smaller patch of visible desk can keep tracking active. New hits require fresh desk readings. The test hides the middle marker when the finger appears folded back toward the palm or both markers appear on the same fingertip. Brief tracking gaps keep the last status visible. Longer gaps show **Unknown**.
+
+A hit counts when a finger changes from hover to touch. To check accuracy at different phone angles, repeat these steps.
+
+1. Slide your fingers along the desk, then lift them. Tap **Clear Hits** and hover for ten seconds. Both counts should stay at zero.
+2. Tap ten times with your index finger while keeping the middle finger curled. Check that only the index count increases. Then try ten middle taps and ten simultaneous taps.
+3. Cover part of the desk and check that the remaining green dots stay on the surface as you tap.
 
 ## Voice
 

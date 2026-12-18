@@ -207,8 +207,8 @@ final class DeskCamera: NSObject, AVCaptureDataOutputSynchronizerDelegate, @unch
                 let handler = VNImageRequestHandler(cvPixelBuffer: pixels, orientation: inverted ? .down : .up)
                 try handler.perform([request])
                 let hand = request.results?.first
-                return [pad(hand, .indexTip, .indexDIP, .indexMCP, inverted),
-                        pad(hand, .middleTip, .middleDIP, .middleMCP, inverted)]
+                return [pad(hand, .indexTip, .indexDIP, .indexPIP, .indexMCP, inverted),
+                        pad(hand, .middleTip, .middleDIP, .middlePIP, .middleMCP, inverted)]
             }
             var pads = (try? detect(inverted: invertedHand)) ?? [Pad(), Pad()]
             if pads.allSatisfy({ $0.points.isEmpty }),
@@ -221,7 +221,11 @@ final class DeskCamera: NSObject, AVCaptureDataOutputSynchronizerDelegate, @unch
             let gravity = motion.deviceMotion.map {
                 axes.orientedGravity(SIMD3($0.gravity.x, $0.gravity.y, $0.gravity.z))
             }
-            var readings = pads.map { DeskReading(point: $0.points.isEmpty ? nil : $0.points[1]) }
+            var readings = pads.map { DeskReading(point: $0.pose?.pad) }
+            // Keep the raw landmarks for excluding the hand from the desk fit.
+            if pads[1].pose?.suppressMiddle(beside: pads[0].pose, in: size) == true {
+                readings[1] = DeskReading(suppressed: true)
+            }
             // Video and depth can run at different rates. Hold the last
             // preview briefly, but never pass old measurements to the tracker.
             var desk: DeskMap?
@@ -286,7 +290,8 @@ final class DeskCamera: NSObject, AVCaptureDataOutputSynchronizerDelegate, @unch
             if let base = pad.base { hand = hand.union(CGRect(origin: base, size: .zero)) }
         }
         let desk = DeskMap(projection: geometry, gravity: gravity,
-                           excluding: hand.insetBy(dx: -0.08, dy: -0.05)) { depthMM($0, side: 3) }
+                           excluding: hand.insetBy(dx: -0.08, dy: -0.05),
+                           confirming: tracker.reference(gravity: gravity, time: time)) { depthMM($0, side: 3) }
         for i in pads.indices {
             readings[i].measure(pad: pads[i].points, projection: geometry, gravity: gravity) {
                 depthMM($0, side: 2)
@@ -335,23 +340,23 @@ final class DeskCamera: NSObject, AVCaptureDataOutputSynchronizerDelegate, @unch
 
     private struct Pad {
         var points: [CGPoint] = []
-        var base: CGPoint?
+        var pose: DeskFingerPose?
+        var base: CGPoint? { pose?.base }
     }
 
     private func pad(_ hand: VNHumanHandPoseObservation?, _ tip: VNHumanHandPoseObservation.JointName,
-                     _ joint: VNHumanHandPoseObservation.JointName, _ base: VNHumanHandPoseObservation.JointName,
-                     _ inverted: Bool) -> Pad {
-        guard let hand, let p = try? hand.recognizedPoint(tip), p.confidence >= 0.5,
-              let q = try? hand.recognizedPoint(joint), q.confidence >= 0.4 else { return Pad() }
-        func oriented(_ x: CGFloat, _ y: CGFloat) -> CGPoint {
-            inverted ? CGPoint(x: 1 - x, y: y) : CGPoint(x: x, y: 1 - y)
+                     _ dip: VNHumanHandPoseObservation.JointName, _ pip: VNHumanHandPoseObservation.JointName,
+                     _ base: VNHumanHandPoseObservation.JointName, _ inverted: Bool) -> Pad {
+        guard let hand else { return Pad() }
+        func point(_ joint: VNHumanHandPoseObservation.JointName, _ minimum: Float) -> CGPoint? {
+            guard let p = try? hand.recognizedPoint(joint), p.confidence >= minimum else { return nil }
+            return inverted ? CGPoint(x: 1 - p.x, y: p.y) : CGPoint(x: p.x, y: 1 - p.y)
         }
-        var pad = Pad(points: [CGFloat(0.12), 0.25, 0.38].map { t in
-            oriented(p.x + t * (q.x - p.x), p.y + t * (q.y - p.y))
-        })
-        if let knuckle = try? hand.recognizedPoint(base), knuckle.confidence >= 0.35 {
-            pad.base = oriented(knuckle.x, knuckle.y)
+        guard let p = point(tip, 0.5), let q = point(dip, 0.4) else { return Pad() }
+        let points = [CGFloat(0.12), 0.25, 0.38].map { t in
+            CGPoint(x: p.x + t * (q.x - p.x), y: p.y + t * (q.y - p.y))
         }
-        return pad
+        let pose = DeskFingerPose(pad: points[1], dip: q, pip: point(pip, 0.4), base: point(base, 0.35))
+        return Pad(points: points, pose: pose)
     }
 }

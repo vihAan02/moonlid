@@ -58,9 +58,10 @@ enum DeskOrientation {
 // Positions and distances below are in camera space, in millimetres.
 // The plane normal points from the camera toward the tabletop.
 struct DeskMap {
-    let height: Double
-    let normal: SIMD3<Double>
+    private(set) var height: Double
+    private(set) var normal: SIMD3<Double>
     let points: [CGPoint]
+    let isPartial: Bool
 
     private struct Sample {
         let image: CGPoint
@@ -69,38 +70,87 @@ struct DeskMap {
     }
 
     init?(projection: DeskProjection, gravity: SIMD3<Double>, excluding hand: CGRect,
+          confirming previous: DeskMap? = nil,
           depth: (CGPoint) -> Double?) {
         guard (0.95...1.05).contains(simd_length(gravity)) else { return nil }
         let down = simd_normalize(SIMD3(-gravity.x, -gravity.y, gravity.z))
-        // Gravity seeds the fit and rejects walls. It doesn't prescribe the
-        // phone's pitch, the lens height or a fixed region of the image.
         var samples: [Sample] = []
-        for row in 1...27 {
-            for column in 1...19 {
-                let p = CGPoint(x: Double(column) / 20, y: Double(row) / 28)
-                guard !hand.contains(p), let z = depth(p), (50...1500).contains(z) else { continue }
-                let position = z * projection.ray(p)
-                let distance = simd_dot(position, down)
-                guard (10...1000).contains(distance) else { continue }
-                samples.append(Sample(image: p, position: position, distance: distance))
+        samples.reserveCapacity(513)
+        func sampleGrid(offset: Double) {
+            for row in 1...27 {
+                for column in 1...19 {
+                    let p = CGPoint(x: (Double(column) + offset) / 20, y: (Double(row) + offset) / 28)
+                    guard !hand.contains(p), let z = depth(p), (50...1500).contains(z) else { continue }
+                    let position = z * projection.ray(p)
+                    let distance = simd_dot(position, down)
+                    guard (10...1000).contains(distance) else { continue }
+                    samples.append(Sample(image: p, position: position, distance: distance))
+                }
             }
         }
-        guard samples.count >= 16 else { return nil }
-        samples.sort { $0.distance < $1.distance }
-        var start = 0
-        var best = 0..<0
-        for end in samples.indices {
-            while samples[end].distance - samples[start].distance > 14 { start += 1 }
-            if end - start + 1 > best.count { best = start..<(end + 1) }
+        sampleGrid(offset: 0)
+        if let previous {
+            // A hand can hide most of the desk. A smaller patch may verify
+            // an existing plane, but must never move it or establish a new one.
+            let matching = samples.filter { abs(previous.clearance($0.position)) <= 4 }
+            if Self.spansDesk(matching), let surface = Self.refine(matching, samples: samples, down: down) {
+                self = surface
+                return
+            }
+            if Self.spansDesk(matching, partial: true),
+               abs(matching.reduce(0.0) { $0 + previous.clearance($1.position) }) <= 2 * Double(matching.count),
+               let check = Self.fit(matching, down: down), simd_distance(check.normal, previous.normal) < 0.08 {
+                self.init(height: previous.height, normal: previous.normal, patch: matching, partial: true)
+                return
+            }
         }
-        guard best.count >= 16 else { return nil }
+        if let surface = Self.findSurface(samples, down: down) {
+            self = surface
+            return
+        }
+        // Look between the original grid points for a narrow or patchy
+        // surface. Keep the same area and geometry requirements on both passes.
+        sampleGrid(offset: 0.5)
+        guard let surface = Self.findSurface(samples, down: down) else { return nil }
+        self = surface
+    }
 
-        // Fit the actual plane to the dominant patch, then refit with
-        // its inliers. This corrects for slight desk slope, noisy depth
-        // and small discrepancies between camera and motion coordinates.
-        var patch = Array(samples[best])
+    private init(height: Double, normal: SIMD3<Double>, patch: [Sample], partial: Bool = false) {
+        self.height = height
+        self.normal = normal
+        points = patch.map(\.image)
+        isPartial = partial
+    }
+
+    private static func spansDesk(_ patch: [Sample], partial: Bool = false) -> Bool {
+        guard patch.count >= (partial ? 8 : 16) else { return false }
+        let bounds = patch.reduce(CGRect.null) { $0.union(CGRect(origin: $1.image, size: .zero)) }
+        return bounds.width >= (partial ? 0.10 : 0.24) && bounds.height >= (partial ? 0.03 : 0.07)
+    }
+
+    private static func findSurface(_ samples: [Sample], down: SIMD3<Double>) -> DeskMap? {
+        guard samples.count >= 16 else { return nil }
+        var remaining = samples.sorted { $0.distance < $1.distance }
+        // A strip of wall can have more points at the same height than the
+        // visible desk. Try other height bands if the strongest one fails.
+        for _ in 0..<3 {
+            var start = 0
+            var best = 0..<0
+            for end in remaining.indices {
+                while remaining[end].distance - remaining[start].distance > 14 { start += 1 }
+                if end - start + 1 > best.count { best = start..<(end + 1) }
+            }
+            guard best.count >= 16 else { return nil }
+            if let desk = refine(Array(remaining[best]), samples: samples, down: down) { return desk }
+            remaining.removeSubrange(best)
+        }
+        return nil
+    }
+
+    private static func refine(_ seed: [Sample], samples: [Sample], down: SIMD3<Double>) -> DeskMap? {
+        var patch = seed
         var n = down
-        var distance = patch[patch.count / 2].distance
+        var distance = 0.0
         for _ in 0..<2 {
             guard let fit = Self.fit(patch, down: down) else { return nil }
             n = fit.normal
@@ -108,11 +158,8 @@ struct DeskMap {
             patch = samples.filter { abs(simd_dot(n, $0.position) - distance) <= 5 }
             guard patch.count >= 16 else { return nil }
         }
-        let bounds = patch.reduce(CGRect.null) { $0.union(CGRect(origin: $1.image, size: .zero)) }
-        guard bounds.width >= 0.24, bounds.height >= 0.07 else { return nil }
-        normal = n
-        height = -distance
-        points = patch.map(\.image)
+        guard spansDesk(patch) else { return nil }
+        return DeskMap(height: -distance, normal: n, patch: patch)
     }
 
     // Regress height against two orthogonal axes in the horizontal plane.
@@ -149,6 +196,17 @@ struct DeskMap {
     func agrees(with previous: DeskMap) -> Bool {
         abs(height - previous.height) < 8 && simd_distance(normal, previous.normal) < 0.05
     }
+
+    // Only smooth small depth fluctuations. Larger changes need to follow
+    // the phone immediately, and the dots must always reflect real samples.
+    func smoothed(from previous: DeskMap) -> DeskMap {
+        guard !isPartial, abs(height - previous.height) < 4,
+              simd_distance(normal, previous.normal) < 0.01 else { return self }
+        var result = self
+        result.height = previous.height * 0.65 + height * 0.35
+        result.normal = simd_normalize(previous.normal * 0.65 + normal * 0.35)
+        return result
+    }
 }
 
 private func median(_ values: [Double]) -> Double {
@@ -159,14 +217,18 @@ private func median(_ values: [Double]) -> Double {
 
 struct DeskReading {
     let point: CGPoint?
+    let suppressed: Bool
     private var samples: [SIMD3<Double>] = []
     private var radii: [Double] = []
 
-    init(point: CGPoint? = nil) { self.point = point }
+    init(point: CGPoint? = nil, suppressed: Bool = false) {
+        self.point = suppressed ? nil : point
+        self.suppressed = suppressed
+    }
 
     mutating func measure(pad: [CGPoint], projection: DeskProjection,
                           gravity: SIMD3<Double>, depth: (CGPoint) -> Double?) {
-        guard let first = pad.first, let last = pad.last,
+        guard !suppressed, let first = pad.first, let last = pad.last,
               (0.95...1.05).contains(simd_length(gravity)) else { return }
         let axis = projection.ray(last) - projection.ray(first)
         let length = simd_length(axis)
@@ -237,6 +299,13 @@ struct DeskFinger {
     }
 
     mutating func update(_ reading: DeskReading, desk: DeskMap?, time: TimeInterval) {
+        // A folded finger is positive evidence to stop, unlike a missed frame.
+        if reading.suppressed {
+            loseContact()
+            point = nil
+            lastSeen = nil
+            return
+        }
         if let p = reading.point {
             if let prior = point, let lastSeen, time - lastSeen < 0.1,
                hypot(prior.x - p.x, prior.y - p.y) < 0.12 {
@@ -280,9 +349,16 @@ struct DeskFinger {
 struct DeskTracker {
     private(set) var desk: DeskMap?
     private(set) var fingers = [DeskFinger(), DeskFinger()]
-    private var pending: DeskMap?
+    private var pending: (map: DeskMap, gravity: SIMD3<Double>, time: TimeInterval)?
     private var lastMapTime: TimeInterval?
     private var lastGravity: SIMD3<Double>?
+    private static let timeout = 0.22
+
+    func reference(gravity: SIMD3<Double>, time: TimeInterval) -> DeskMap? {
+        guard let lastMapTime, time > lastMapTime, time - lastMapTime <= Self.timeout,
+              let lastGravity, simd_distance(lastGravity, gravity) < 0.005 else { return nil }
+        return desk
+    }
 
     mutating func resetCounts() {
         for i in fingers.indices { fingers[i].resetCount() }
@@ -291,7 +367,7 @@ struct DeskTracker {
     // Acquire a new plane automatically at any phone angle. Require two
     // agreeing maps after movement, preserving the session's hit counts.
     mutating func process(map: DeskMap?, readings: [DeskReading], gravity: SIMD3<Double>?, time: TimeInterval) {
-        let expired = lastMapTime.map { time - $0 > 0.22 || time <= $0 } ?? false
+        let expired = lastMapTime.map { time - $0 > Self.timeout || time <= $0 } ?? false
         let moved: Bool
         if let previous = lastGravity, let gravity {
             moved = simd_distance(previous, gravity) > 0.05
@@ -300,27 +376,31 @@ struct DeskTracker {
         }
         if moved || expired {
             desk = nil
-            pending = nil
+            lastGravity = nil
+            lastMapTime = nil
             for i in fingers.indices { fingers[i].loseContact() }
         }
+        var current: DeskMap?
         if let map, let gravity {
-            lastGravity = gravity
-            lastMapTime = time
-            if let previous = desk, map.agrees(with: previous) {
-                desk = map
-                pending = nil
-            } else if let pending, map.agrees(with: pending) {
-                // A single bad fit shouldn't flash a status change. Only
-                // invalidate the previous reference once a replacement wins.
+            let steady = reference(gravity: gravity, time: time)
+            if let previous = desk, map.agrees(with: previous), !map.isPartial || steady != nil {
+                current = steady == nil ? map : map.smoothed(from: previous)
+            } else if !map.isPartial, let pending, time > pending.time, time - pending.time <= Self.timeout,
+                      simd_distance(gravity, pending.gravity) <= 0.05, map.agrees(with: pending.map) {
                 for i in fingers.indices { fingers[i].loseContact() }
-                desk = map
+                current = map
+            }
+            if let current {
+                desk = current
                 self.pending = nil
-            } else {
-                if pending != nil { desk = nil }
-                pending = map
+                lastMapTime = time
+                // Compare tilt against the last full fit so gradual movement
+                // cannot keep an old reference alive on partial patches.
+                if !current.isPartial { lastGravity = gravity }
+            } else if !map.isPartial {
+                pending = (map, gravity, time)
             }
         }
-        let current = map != nil && pending == nil && gravity != nil ? desk : nil
         for i in fingers.indices {
             let reading = readings.count == 2 ? readings[i] : DeskReading()
             fingers[i].update(reading, desk: current, time: time)

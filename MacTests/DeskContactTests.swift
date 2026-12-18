@@ -169,6 +169,121 @@ final class DeskContactTests: XCTestCase {
         })
     }
 
+    func testDeskBehindLargerInvalidHeightBand() throws {
+        let scene = Scene(angle: 90)
+        let desk = try XCTUnwrap(DeskMap(projection: projection, gravity: scene.gravity, excluding: .null) { p in
+            // A wall contributes 38 points to the busiest height band.
+            if (0.56...0.61).contains(p.y) { return 200 }
+            if (0.76...0.88).contains(p.y), (0.11...0.41).contains(p.x) { return scene.depth(p) }
+            return nil
+        })
+        XCTAssertEqual(desk.height, -145, accuracy: 0.1)
+        XCTAssertTrue(desk.points.allSatisfy { $0.y > 0.76 })
+    }
+
+    func testSecondGridFindsNarrowDeskAtStartup() throws {
+        let scene = Scene(angle: 90)
+        // Only two rows of the first grid land in the visible patch.
+        let desk = try XCTUnwrap(DeskMap(projection: projection, gravity: scene.gravity, excluding: .null) { p in
+            guard (0.225...0.5).contains(p.x), (0.727...0.817).contains(p.y) else { return nil }
+            return scene.depth(p)
+        })
+        XCTAssertEqual(desk.height, -145, accuracy: 0.1)
+        XCTAssertFalse(desk.isPartial)
+    }
+
+    func testPartialDeskMustMatchLiveDepthAndCannotStartTracking() throws {
+        let scene = Scene(angle: 90)
+        let full = try map(scene)
+        func smallPatch(_ prior: DeskMap?, shift: Double = 0) -> DeskMap? {
+            let surface = Scene(angle: 90, height: scene.height + shift)
+            return DeskMap(projection: projection, gravity: scene.gravity, excluding: .null, confirming: prior) { p in
+                guard (0.12...0.32).contains(p.x), (0.78...0.835).contains(p.y) else { return nil }
+                return surface.depth(p)
+            }
+        }
+        XCTAssertNil(smallPatch(nil))
+        XCTAssertNil(smallPatch(full, shift: 12))
+        let partial = try XCTUnwrap(smallPatch(full))
+        XCTAssertTrue(partial.isPartial)
+        XCTAssertEqual(partial.height, full.height)
+        XCTAssertEqual(partial.normal, full.normal)
+        XCTAssertEqual(partial.points.count, 8)
+
+        var tracker = DeskTracker()
+        var time = 0.0
+        func feed(_ source: DeskMap?, gap: Double, frames: Int) {
+            for _ in 0..<frames {
+                time += 0.04
+                tracker.process(map: source, readings: [reading(scene, gap: gap), DeskReading()],
+                                gravity: scene.gravity, time: time)
+            }
+        }
+        feed(partial, gap: 0, frames: 4)
+        XCTAssertNil(tracker.desk)
+        feed(full, gap: 14, frames: 4)
+        XCTAssertNotNil(tracker.reference(gravity: scene.gravity, time: time + 0.04))
+        XCTAssertNil(tracker.reference(gravity: Scene(angle: 91).gravity, time: time + 0.04))
+        feed(partial, gap: 0, frames: 8)
+        XCTAssertEqual(tracker.fingers[0].count, 1)
+        XCTAssertEqual(tracker.fingers[0].state, .touching)
+        feed(partial, gap: 14, frames: 3)
+        feed(nil, gap: 0, frames: 3)
+        XCTAssertEqual(tracker.fingers[0].state, .hover)
+        XCTAssertEqual(tracker.fingers[0].count, 1)
+        feed(nil, gap: 0, frames: 4)
+        XCTAssertNil(tracker.desk)
+        XCTAssertNil(tracker.reference(gravity: scene.gravity, time: time + 0.04))
+    }
+
+    func testSmallDepthJitterIsDampedAndCompetingFitCannotExtendLock() throws {
+        let scene = Scene(angle: 90)
+        let surface = try map(scene)
+        var tracker = DeskTracker()
+        func feed(_ desk: DeskMap?, time: Double) {
+            tracker.process(map: desk, readings: [], gravity: scene.gravity, time: time)
+        }
+        feed(surface, time: 0)
+        feed(surface, time: 0.04)
+        let noisy = try map(Scene(angle: 90, height: 147))
+        feed(noisy, time: 0.08)
+        let smoothed = try XCTUnwrap(tracker.desk)
+        XCTAssertLessThan(abs(smoothed.height - surface.height), 1)
+        XCTAssertGreaterThan(abs(smoothed.height - surface.height), 0.1)
+        let competing = try map(Scene(angle: 90, height: 210))
+        feed(competing, time: 0.24)
+        XCTAssertNotNil(tracker.desk)
+        feed(nil, time: 0.32)
+        XCTAssertNil(tracker.desk)
+        feed(competing, time: 0.36)
+        XCTAssertEqual(tracker.desk?.height, competing.height)
+    }
+
+    func testSuppressedMiddleClearsImmediatelyAndRequiresNewHover() throws {
+        let scene = Scene(angle: 70)
+        let desk = try map(scene)
+        var tracker = DeskTracker()
+        let touch = reading(scene, gap: 0)
+        var time = 0.0
+        func feed(_ middle: DeskReading, frames: Int) {
+            for _ in 0..<frames {
+                time += 0.04
+                tracker.process(map: desk, readings: [touch, middle], gravity: scene.gravity, time: time)
+            }
+        }
+        let raised = reading(scene, gap: 14)
+        feed(raised, frames: 4)
+        feed(DeskReading(point: touch.point, suppressed: true), frames: 1)
+        XCTAssertEqual(tracker.fingers.map(\.state), [.touching, .unknown])
+        XCTAssertNil(tracker.fingers[1].point)
+        XCTAssertNil(tracker.fingers[1].gap)
+        feed(touch, frames: 3)
+        XCTAssertEqual(tracker.fingers[1].count, 0)
+        feed(raised, frames: 3)
+        feed(touch, frames: 3)
+        XCTAssertEqual(tracker.fingers.map(\.count), [0, 1])
+    }
+
     func testDeskSpillAndMissingFingerDepthAreUnknown() throws {
         let scene = Scene(angle: 90)
         let desk = try map(scene)

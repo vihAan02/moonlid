@@ -213,8 +213,11 @@ struct DeskLiveView: View {
         .padding(.horizontal, 14)
         .padding(.vertical, 10)
         .task(id: detectedGuide) {
-            // A dropped depth frame mustn't replace the instructions.
-            if guide != nil { try? await Task.sleep(for: .milliseconds(300)) }
+            // The tracker already debounces desk acquisition and loss.
+            // Only delay hints that change while the desk stays in view.
+            if let guide, guide != .desk, detectedGuide != .desk {
+                try? await Task.sleep(for: .milliseconds(300))
+            }
             if !Task.isCancelled { guide = detectedGuide }
         }
     }
@@ -349,7 +352,7 @@ struct DeskLiveView: View {
             // Reserve the same line boxes regardless of the current
             // symbol or hint so a status change never resizes the preview.
             HStack {
-                let looking = (guide ?? detectedGuide) == .desk
+                let looking = frame.desk == nil
                 Label(looking ? "Finding desk" : "Desk detected", systemImage: looking ? "viewfinder" : "checkmark.circle.fill")
                     .font(.subheadline.weight(.medium))
                 Spacer()
